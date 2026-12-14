@@ -13,14 +13,86 @@ import {
   HiOutlineInformationCircle
 } from 'react-icons/hi2';
 
-export default function QueueAnimationSimulator() {
-  // 1. Fixed Compulsory System Rules (From server/src/config/constfants.js)
-  const SYSTEM_CONFIG = {
-    EMAIL_RATE_LIMIT_PER_SEC: 7,
-    HIGH_PRIORITY_WEIGHT: 5,
-    LOW_PRIORITY_WEIGHT: 2,
-    MAX_ATTEMPTS: 3
+// 1. Fixed Compulsory System Rules (From server/src/config/constfants.js)
+const SYSTEM_CONFIG = {
+  EMAIL_RATE_LIMIT_PER_SEC: 7,
+  HIGH_PRIORITY_WEIGHT: 5,
+  LOW_PRIORITY_WEIGHT: 2,
+  MAX_ATTEMPTS: 3
+};
+
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function cubicBezierPoint(t, p0, p1, p2, p3) {
+  const u = 1 - t;
+  const tt = t * t;
+  const uu = u * u;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  return {
+    x: uuu * p0.x + 3 * uu * t * p1.x + 3 * u * tt * p2.x + ttt * p3.x,
+    y: uuu * p0.y + 3 * uu * t * p1.y + 3 * u * tt * p2.y + ttt * p3.y
   };
+}
+
+// Builds a smooth D-shaped (left -> top -> right) cubic Bezier path into the Token Reservoir
+function buildDPathTrajectory(start, end, priority) {
+  const dx = end.x - start.x;
+  const absDx = Math.abs(dx);
+  const isHorizontalStage = absDx > 60;
+
+  let cp1;
+  let cp2;
+
+  if (isHorizontalStage) {
+    const baseMinY = Math.min(start.y, end.y);
+    const arcLift =
+      priority === 'HIGH'
+        ? Math.max(68, Math.min(115, absDx * 0.24))
+        : Math.max(105, Math.min(155, absDx * 0.3));
+    const topY = Math.max(-24, baseMinY - arcLift);
+
+    cp1 = { x: start.x + dx * 0.14, y: topY };
+    cp2 = { x: start.x + dx * 0.8, y: topY };
+  } else {
+    const bowX = Math.max(start.x, end.x) + 72;
+    cp1 = { x: bowX, y: start.y - 28 };
+    cp2 = { x: bowX, y: end.y - 28 };
+  }
+
+  return {
+    start,
+    cp1,
+    cp2,
+    end,
+    pathD: `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} C ${cp1.x.toFixed(1)} ${cp1.y.toFixed(1)}, ${cp2.x.toFixed(1)} ${cp2.y.toFixed(1)}, ${end.x.toFixed(1)} ${end.y.toFixed(1)}`
+  };
+}
+
+function getJobBadgeClasses(job, isOverlay = false) {
+  if (job.willFail) {
+    return isOverlay
+      ? 'bg-[#2a0c16]/95 border-2 border-rose-400 text-rose-200 shadow-[0_0_20px_rgba(244,63,94,0.75)] ring-2 ring-rose-400/50'
+      : 'bg-rose-500/25 border-2 border-rose-500 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.5)] ring-2 ring-rose-400/30';
+  }
+  if (job.isRetry && job.priority === 'HIGH') {
+    return isOverlay
+      ? 'bg-[#261a08]/95 border-2 border-amber-400 text-amber-200 shadow-[0_0_20px_rgba(245,158,11,0.65)]'
+      : 'bg-amber-500/20 border border-amber-400 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.3)]';
+  }
+  if (job.priority === 'HIGH') {
+    return isOverlay
+      ? 'bg-[#082419]/95 border-2 border-emerald-400 text-emerald-200 shadow-[0_0_20px_rgba(52,211,153,0.7)]'
+      : 'bg-emerald-500/15 border border-emerald-400 text-emerald-300 shadow-[0_0_10px_rgba(34,197,94,0.25)]';
+  }
+  return isOverlay
+    ? 'bg-[#072029]/95 border-2 border-cyan-400 text-cyan-200 shadow-[0_0_20px_rgba(34,211,238,0.7)]'
+    : 'bg-cyan-500/15 border border-cyan-400 text-cyan-300 shadow-[0_0_10px_rgba(6,182,212,0.25)]';
+}
+
+export default function QueueAnimationSimulator() {
 
   // 2. User Input State (Predefined default: High = 10, Low = 8)
   const [inputHigh, setInputHigh] = useState(10);
@@ -54,6 +126,12 @@ export default function QueueAnimationSimulator() {
   const [assignedTokensHigh, setAssignedTokensHigh] = useState(0);
   const [assignedTokensLow, setAssignedTokensLow] = useState(0);
 
+  // Queue -> Token Reservoir Flying Animation State
+  const [flyingJobs, setFlyingJobs] = useState([]);
+  const [inFlightJobIds, setInFlightJobIds] = useState(() => new Set());
+  const [dockedTokenJobs, setDockedTokenJobs] = useState({});
+  const [activeTargetSlots, setActiveTargetSlots] = useState({});
+
   // Selectable Speeds (0.5x, 1x, 1.5x, 2x)
   const [speedMultiplier, setSpeedMultiplier] = useState(1);
 
@@ -78,6 +156,27 @@ export default function QueueAnimationSimulator() {
   const simSecondsRef = useRef(0.0);
   const currentCycleRef = useRef(0);
   const speedMultiplierRef = useRef(1);
+
+  // DOM & Animation Refs for Queue -> Token Reservoir Flight
+  const stageRef = useRef(null);
+  const highTrackRef = useRef(null);
+  const lowTrackRef = useRef(null);
+  const jobElRefs = useRef({});
+  const tokenSlotRefs = useRef([]);
+  const flyingElRefs = useRef({});
+  const flyingPathRefs = useRef({});
+  const rafIdRef = useRef(null);
+
+  const resetFlightVisuals = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    setFlyingJobs([]);
+    setInFlightJobIds(new Set());
+    setDockedTokenJobs({});
+    setActiveTargetSlots({});
+  }, []);
 
   useEffect(() => {
     speedMultiplierRef.current = speedMultiplier;
@@ -126,6 +225,7 @@ export default function QueueAnimationSimulator() {
     currentCycleRef.current = 0;
 
     // Update state
+    resetFlightVisuals();
     setHighQueue(initialHigh);
     setLowQueue(initialLow);
     setProcessingQueue([]);
@@ -147,7 +247,7 @@ export default function QueueAnimationSimulator() {
       `Staged ${highCount} High Priority jobs and ${lowCount} Low Priority jobs. Ready to run.`,
       'info'
     );
-  }, [inputHigh, inputLow, SYSTEM_CONFIG.MAX_ATTEMPTS, recordEvent]);
+  }, [inputHigh, inputLow, recordEvent, resetFlightVisuals]);
 
   // Initial stage on mount with predefined defaults (10 High, 8 Low)
   useEffect(() => {
@@ -187,6 +287,7 @@ export default function QueueAnimationSimulator() {
 
   // Interactive Toggle: Mark Job in High Priority Queue to fail or succeed
   const toggleJobFailureHigh = (jobId) => {
+    if (inFlightJobIds.has(jobId)) return;
     const updated = highQueueRef.current.map((j) => {
       if (j.id === jobId) {
         const nextState = !j.willFail;
@@ -208,6 +309,7 @@ export default function QueueAnimationSimulator() {
 
   // Interactive Toggle: Mark Job in Low Priority Queue to fail or succeed
   const toggleJobFailureLow = (jobId) => {
+    if (inFlightJobIds.has(jobId)) return;
     const updated = lowQueueRef.current.map((j) => {
       if (j.id === jobId) {
         const nextState = !j.willFail;
@@ -275,6 +377,7 @@ export default function QueueAnimationSimulator() {
   const handlePause = () => {
     setIsRunning(false);
     setIsPaused(true);
+    resetFlightVisuals();
     recordEvent(
       `T = ${simSecondsRef.current.toFixed(1)}s`,
       'Simulation Paused',
@@ -290,6 +393,7 @@ export default function QueueAnimationSimulator() {
     let cancelled = false;
 
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms / (speedMultiplierRef.current || 1)));
+    const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
 
     const runSimulationLoop = async () => {
       while (!cancelled) {
@@ -344,8 +448,10 @@ export default function QueueAnimationSimulator() {
           }
 
           setBucketTokens(7);
-          setAssignedTokensHigh(highToTake);
-          setAssignedTokensLow(lowToTake);
+          setAssignedTokensHigh(0);
+          setAssignedTokensLow(0);
+          setDockedTokenJobs({});
+          setActiveTargetSlots({});
 
           recordEvent(
             `T = ${simSecondsRef.current.toFixed(1)}s`,
@@ -354,17 +460,222 @@ export default function QueueAnimationSimulator() {
             'token'
           );
 
-          // Hold visually for token checkout
-          await sleep(400);
-          if (cancelled) break;
-
-          // --- STEP B: ATOMIC RPOPLPUSH TRANSFER TO PROCESSING QUEUE ---
+          // Prepare ordered batch jobs and animate each along a D-path (left -> top -> right) to Token Reservoir
           const batchHigh = currentHigh.slice(0, highToTake);
           const remainingHigh = currentHigh.slice(highToTake);
 
           const batchLow = currentLow.slice(0, lowToTake);
           const remainingLow = currentLow.slice(lowToTake);
 
+          const transferPlan = [
+            ...batchHigh.map((job, idx) => ({ job, slotIdx: idx })),
+            ...batchLow.map((job, idx) => ({ job, slotIdx: highToTake + idx }))
+          ];
+
+          if (highTrackRef.current) highTrackRef.current.scrollLeft = 0;
+          if (lowTrackRef.current) lowTrackRef.current.scrollLeft = 0;
+
+          await nextFrame();
+          if (cancelled) {
+            if (currentCycleRef.current === cycleNum) {
+              currentCycleRef.current = cycleNum - 1;
+              setCurrentCycle(cycleNum - 1);
+            }
+            resetFlightVisuals();
+            break;
+          }
+
+          const prefersReducedMotion =
+            typeof window !== 'undefined' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+          const stageEl = stageRef.current;
+          const flightItems = [];
+
+          if (stageEl && !prefersReducedMotion) {
+            const stageRect = stageEl.getBoundingClientRect();
+            const highTrackRect = highTrackRef.current?.getBoundingClientRect();
+            const lowTrackRect = lowTrackRef.current?.getBoundingClientRect();
+
+            transferPlan.forEach(({ job, slotIdx }) => {
+              const jobEl = jobElRefs.current[job.id];
+              const slotEl = tokenSlotRefs.current[slotIdx];
+              if (!jobEl || !slotEl) return;
+
+              const startRect = jobEl.getBoundingClientRect();
+              const endRect = slotEl.getBoundingClientRect();
+              const trackRect = job.priority === 'HIGH' ? highTrackRect : lowTrackRect;
+
+              let startX = startRect.left - stageRect.left + startRect.width / 2;
+              const startY = startRect.top - stageRect.top + startRect.height / 2;
+
+              if (trackRect) {
+                const minTrackX = trackRect.left - stageRect.left + 20;
+                const maxTrackX = trackRect.right - stageRect.left - 20;
+                startX = Math.max(minTrackX, Math.min(maxTrackX, startX));
+              }
+
+              const endX = endRect.left - stageRect.left + endRect.width / 2;
+              const endY = endRect.top - stageRect.top + endRect.height / 2;
+
+              const curve = buildDPathTrajectory(
+                { x: startX, y: startY },
+                { x: endX, y: endY },
+                job.priority
+              );
+
+              flightItems.push({
+                job,
+                slotIdx,
+                ...curve,
+                launched: false,
+                landed: false
+              });
+            });
+          }
+
+          if (flightItems.length === 0) {
+            const docked = {};
+            transferPlan.forEach(({ job, slotIdx }) => {
+              docked[slotIdx] = job;
+            });
+            setDockedTokenJobs(docked);
+            setAssignedTokensHigh(highToTake);
+            setAssignedTokensLow(lowToTake);
+            await sleep(400);
+          } else {
+            const targets = {};
+            flightItems.forEach((item) => {
+              targets[item.slotIdx] = item.job.priority;
+            });
+            setActiveTargetSlots(targets);
+            setFlyingJobs(flightItems);
+
+            await nextFrame();
+            if (cancelled) {
+              if (currentCycleRef.current === cycleNum) {
+                currentCycleRef.current = cycleNum - 1;
+                setCurrentCycle(cycleNum - 1);
+              }
+              resetFlightVisuals();
+              break;
+            }
+
+            await new Promise((resolve) => {
+              const staggerMs = 115;
+              const flightMs = 680;
+              const pathLengths = {};
+              let simElapsedMs = 0;
+              let lastTs = performance.now();
+
+              const tickFlight = (now) => {
+                if (cancelled) {
+                  rafIdRef.current = null;
+                  resolve();
+                  return;
+                }
+
+                const rawDt = Math.min(50, Math.max(0, now - lastTs));
+                lastTs = now;
+                simElapsedMs += rawDt * (speedMultiplierRef.current || 1);
+
+                flightItems.forEach((item, idx) => {
+                  const launchAt = idx * staggerMs;
+                  const rawT = (simElapsedMs - launchAt) / flightMs;
+                  if (rawT < 0) return;
+
+                  if (!item.launched) {
+                    item.launched = true;
+                    setInFlightJobIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(item.job.id);
+                      return next;
+                    });
+                  }
+
+                  const clampedT = Math.min(1, rawT);
+                  const eased = easeInOutCubic(clampedT);
+                  const pt = cubicBezierPoint(eased, item.start, item.cp1, item.cp2, item.end);
+                  const scale = 1 + Math.sin(clampedT * Math.PI) * 0.22;
+
+                  const flyingEl = flyingElRefs.current[item.job.id];
+                  if (flyingEl) {
+                    if (rawT < 1) {
+                      flyingEl.style.opacity = '1';
+                      flyingEl.style.transform = `translate3d(${(pt.x - 20).toFixed(2)}px, ${(pt.y - 20).toFixed(2)}px, 0) scale(${scale.toFixed(3)})`;
+                    } else {
+                      flyingEl.style.opacity = '0';
+                    }
+                  }
+
+                  const pathEl = flyingPathRefs.current[item.job.id];
+                  if (pathEl) {
+                    if (pathLengths[item.job.id] === undefined) {
+                      pathLengths[item.job.id] = pathEl.getTotalLength();
+                    }
+                    const len = pathLengths[item.job.id];
+                    pathEl.style.strokeDasharray = `${len} ${len}`;
+                    pathEl.style.strokeDashoffset = `${(len * (1 - eased)).toFixed(2)}`;
+                    pathEl.style.opacity =
+                      rawT < 1 ? '0.9' : Math.max(0.15, 0.9 - (rawT - 1) * 1.8).toFixed(2);
+                  }
+
+                  if (rawT >= 1 && !item.landed) {
+                    item.landed = true;
+                    setDockedTokenJobs((prev) => ({ ...prev, [item.slotIdx]: item.job }));
+                    setActiveTargetSlots((prev) => {
+                      const next = { ...prev };
+                      delete next[item.slotIdx];
+                      return next;
+                    });
+                    if (item.job.priority === 'HIGH') {
+                      setAssignedTokensHigh((prev) => prev + 1);
+                    } else {
+                      setAssignedTokensLow((prev) => prev + 1);
+                    }
+                  }
+                });
+
+                if (flightItems.every((item) => item.landed)) {
+                  rafIdRef.current = null;
+                  resolve();
+                  return;
+                }
+
+                rafIdRef.current = requestAnimationFrame(tickFlight);
+              };
+
+              rafIdRef.current = requestAnimationFrame(tickFlight);
+            });
+
+            if (cancelled) {
+              if (currentCycleRef.current === cycleNum) {
+                currentCycleRef.current = cycleNum - 1;
+                setCurrentCycle(cycleNum - 1);
+              }
+              resetFlightVisuals();
+              setAssignedTokensHigh(0);
+              setAssignedTokensLow(0);
+              break;
+            }
+
+            // Brief beat so user sees all docked jobs inside the Token Reservoir
+            await sleep(220);
+          }
+
+          if (cancelled) {
+            if (currentCycleRef.current === cycleNum) {
+              currentCycleRef.current = cycleNum - 1;
+              setCurrentCycle(cycleNum - 1);
+            }
+            resetFlightVisuals();
+            setAssignedTokensHigh(0);
+            setAssignedTokensLow(0);
+            break;
+          }
+
+          // --- STEP B: ATOMIC RPOPLPUSH TRANSFER TO PROCESSING QUEUE ---
+          resetFlightVisuals();
           combinedBatch = [...batchHigh, ...batchLow];
 
           highQueueRef.current = remainingHigh;
@@ -527,8 +838,12 @@ export default function QueueAnimationSimulator() {
 
     return () => {
       cancelled = true;
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
     };
-  }, [isRunning, recordEvent]);
+  }, [isRunning, recordEvent, resetFlightVisuals]);
 
   return (
     <div className="w-full rounded-2xl border transition-all duration-300 font-sans bg-[#0d0d16] border-white/10 shadow-2xl">
@@ -749,8 +1064,87 @@ export default function QueueAnimationSimulator() {
       <div className="p-4 sm:p-5 space-y-4">
         
         {/* 3-COLUMN DESKTOP STAGE (Column 1: Inbound Queues | Column 2: Redis Token Bucket | Column 3: Processing & DLQ) */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-          
+        <div ref={stageRef} className="relative grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          {/* Shared Animation Overlay: D-Path Trajectories & Flying Job Circles (Queue -> Token Reservoir) */}
+          {flyingJobs.length > 0 && (
+            <div className="pointer-events-none absolute inset-0 z-40 overflow-visible" aria-hidden="true">
+              <svg className="absolute inset-0 w-full h-full overflow-visible">
+                <defs>
+                  <filter id="job-flight-glow" x="-30%" y="-30%" width="160%" height="160%">
+                    <feGaussianBlur stdDeviation="2.5" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
+                </defs>
+                {flyingJobs.map((item) => {
+                  const strokeColor = item.job.willFail
+                    ? '#fb7185'
+                    : item.job.priority === 'HIGH'
+                    ? '#34d399'
+                    : '#22d3ee';
+                  return (
+                    <g key={`path-${item.job.id}`}>
+                      <path
+                        d={item.pathD}
+                        fill="none"
+                        stroke={strokeColor}
+                        strokeWidth="1.5"
+                        strokeDasharray="4 5"
+                        strokeOpacity="0.22"
+                      />
+                      <path
+                        ref={(el) => {
+                          if (el) flyingPathRefs.current[item.job.id] = el;
+                          else delete flyingPathRefs.current[item.job.id];
+                        }}
+                        d={item.pathD}
+                        fill="none"
+                        stroke={strokeColor}
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        filter="url(#job-flight-glow)"
+                        style={{ opacity: 0 }}
+                      />
+                    </g>
+                  );
+                })}
+              </svg>
+
+              {flyingJobs.map((item) => {
+                const { job } = item;
+                return (
+                  <div
+                    key={`fly-${job.id}`}
+                    ref={(el) => {
+                      if (el) flyingElRefs.current[job.id] = el;
+                      else delete flyingElRefs.current[job.id];
+                    }}
+                    style={{
+                      opacity: 0,
+                      transform: `translate3d(${(item.start.x - 20).toFixed(1)}px, ${(item.start.y - 20).toFixed(1)}px, 0)`,
+                      willChange: 'transform, opacity'
+                    }}
+                    className={`absolute top-0 left-0 w-10 h-10 rounded-full flex flex-col items-center justify-center font-mono font-bold text-xs ${getJobBadgeClasses(job, true)}`}
+                  >
+                    <span className="leading-tight">#{job.id}</span>
+                    {job.willFail && (
+                      <span className="text-[7px] font-extrabold text-rose-300 uppercase tracking-tight -mt-0.5">
+                        FAIL
+                      </span>
+                    )}
+                    {job.attempts > 1 && (
+                      <span className="absolute -top-1 -right-1 text-[8px] font-mono font-bold bg-amber-500 text-black px-1 rounded-full border border-black shadow">
+                        {job.attempts}/3
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* COLUMN 1: High Priority & Low Priority Queues (Stacked in Col 1) */}
           <div className="lg:col-span-4 flex flex-col gap-3 justify-between">
             {/* High Priority Queue Card */}
@@ -775,46 +1169,60 @@ export default function QueueAnimationSimulator() {
               </div>
 
               {/* Conveyor Track for High Priority */}
-              <div className="w-full flex items-center gap-2 overflow-x-auto py-2 px-1 min-h-[58px] scrollbar-thin rounded-lg bg-black/20 border border-white/[0.04]">
+              <div
+                ref={highTrackRef}
+                className="w-full flex items-center gap-2 overflow-x-auto py-2 px-1 min-h-[58px] scrollbar-thin rounded-lg bg-black/20 border border-white/[0.04]"
+              >
                 {highQueue.length === 0 ? (
                   <div className="text-xs font-mono text-slate-500 italic py-2 text-center w-full">
                     Queue Empty (Borrowable by Low)
                   </div>
                 ) : (
-                  highQueue.map((job) => (
-                    <div
-                      key={job.id}
-                      onClick={() => toggleJobFailureHigh(job.id)}
-                      className="shrink-0 transition-all duration-300 cursor-pointer group"
-                      title={
-                        job.willFail
-                          ? `Job #${job.id} is ARMED TO FAIL (Click to make normal)`
-                          : `Job #${job.id} is NORMAL (Click to arm as failure)`
-                      }
-                    >
+                  highQueue.map((job) => {
+                    const isLaunching = inFlightJobIds.has(job.id);
+                    return (
                       <div
-                        className={`w-10 h-10 rounded-full flex flex-col items-center justify-center relative font-mono font-bold text-xs shadow-md transition-all group-hover:scale-110 active:scale-95 ${
-                          job.willFail
-                            ? 'bg-rose-500/25 border-2 border-rose-500 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.5)] ring-2 ring-rose-400/30'
-                            : job.isRetry
-                            ? 'bg-amber-500/20 border border-amber-400 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.3)]'
-                            : 'bg-emerald-500/15 border border-emerald-400 text-emerald-300 shadow-[0_0_10px_rgba(34,197,94,0.25)]'
+                        key={job.id}
+                        ref={(el) => {
+                          if (el) jobElRefs.current[job.id] = el;
+                          else delete jobElRefs.current[job.id];
+                        }}
+                        onClick={() => toggleJobFailureHigh(job.id)}
+                        className={`shrink-0 transition-all duration-200 ${
+                          isLaunching ? 'pointer-events-none' : 'cursor-pointer group'
                         }`}
+                        title={
+                          isLaunching
+                            ? `Job #${job.id} moving to Token Reservoir`
+                            : job.willFail
+                            ? `Job #${job.id} is ARMED TO FAIL (Click to make normal)`
+                            : `Job #${job.id} is NORMAL (Click to arm as failure)`
+                        }
                       >
-                        <span className="leading-tight">#{job.id}</span>
-                        {job.willFail && (
-                          <span className="text-[7px] font-extrabold text-rose-300 uppercase tracking-tight -mt-0.5">
-                            FAIL
-                          </span>
-                        )}
-                        {job.attempts > 1 && (
-                          <span className="absolute -top-1 -right-1 text-[8px] font-mono font-bold bg-amber-500 text-black px-1 rounded-full border border-black shadow">
-                            {job.attempts}/3
-                          </span>
+                        {isLaunching ? (
+                          <div className="w-10 h-10 rounded-full border border-dashed border-emerald-400/40 bg-emerald-500/5 flex items-center justify-center font-mono text-[10px] text-emerald-400/45">
+                            #{job.id}
+                          </div>
+                        ) : (
+                          <div
+                            className={`w-10 h-10 rounded-full flex flex-col items-center justify-center relative font-mono font-bold text-xs shadow-md transition-all group-hover:scale-110 active:scale-95 ${getJobBadgeClasses(job)}`}
+                          >
+                            <span className="leading-tight">#{job.id}</span>
+                            {job.willFail && (
+                              <span className="text-[7px] font-extrabold text-rose-300 uppercase tracking-tight -mt-0.5">
+                                FAIL
+                              </span>
+                            )}
+                            {job.attempts > 1 && (
+                              <span className="absolute -top-1 -right-1 text-[8px] font-mono font-bold bg-amber-500 text-black px-1 rounded-full border border-black shadow">
+                                {job.attempts}/3
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -841,44 +1249,60 @@ export default function QueueAnimationSimulator() {
               </div>
 
               {/* Conveyor Track for Low Priority */}
-              <div className="w-full flex items-center gap-2 overflow-x-auto py-2 px-1 min-h-[58px] scrollbar-thin rounded-lg bg-black/20 border border-white/[0.04]">
+              <div
+                ref={lowTrackRef}
+                className="w-full flex items-center gap-2 overflow-x-auto py-2 px-1 min-h-[58px] scrollbar-thin rounded-lg bg-black/20 border border-white/[0.04]"
+              >
                 {lowQueue.length === 0 ? (
                   <div className="text-xs font-mono text-slate-500 italic py-2 text-center w-full">
                     Queue Empty
                   </div>
                 ) : (
-                  lowQueue.map((job) => (
-                    <div
-                      key={job.id}
-                      onClick={() => toggleJobFailureLow(job.id)}
-                      className="shrink-0 transition-all duration-300 cursor-pointer group"
-                      title={
-                        job.willFail
-                          ? `Job #${job.id} is ARMED TO FAIL (Click to make normal)`
-                          : `Job #${job.id} is NORMAL (Click to arm as failure)`
-                      }
-                    >
+                  lowQueue.map((job) => {
+                    const isLaunching = inFlightJobIds.has(job.id);
+                    return (
                       <div
-                        className={`w-10 h-10 rounded-full flex flex-col items-center justify-center relative font-mono font-bold text-xs shadow-md transition-all group-hover:scale-110 active:scale-95 ${
-                          job.willFail
-                            ? 'bg-rose-500/25 border-2 border-rose-500 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.5)] ring-2 ring-rose-400/30'
-                            : 'bg-cyan-500/15 border border-cyan-400 text-cyan-300 shadow-[0_0_10px_rgba(6,182,212,0.25)]'
+                        key={job.id}
+                        ref={(el) => {
+                          if (el) jobElRefs.current[job.id] = el;
+                          else delete jobElRefs.current[job.id];
+                        }}
+                        onClick={() => toggleJobFailureLow(job.id)}
+                        className={`shrink-0 transition-all duration-200 ${
+                          isLaunching ? 'pointer-events-none' : 'cursor-pointer group'
                         }`}
+                        title={
+                          isLaunching
+                            ? `Job #${job.id} moving to Token Reservoir`
+                            : job.willFail
+                            ? `Job #${job.id} is ARMED TO FAIL (Click to make normal)`
+                            : `Job #${job.id} is NORMAL (Click to arm as failure)`
+                        }
                       >
-                        <span className="leading-tight">#{job.id}</span>
-                        {job.willFail && (
-                          <span className="text-[7px] font-extrabold text-rose-300 uppercase tracking-tight -mt-0.5">
-                            FAIL
-                          </span>
-                        )}
-                        {job.attempts > 1 && (
-                          <span className="absolute -top-1 -right-1 text-[8px] font-mono font-bold bg-amber-500 text-black px-1 rounded-full border border-black shadow">
-                            {job.attempts}/3
-                          </span>
+                        {isLaunching ? (
+                          <div className="w-10 h-10 rounded-full border border-dashed border-cyan-400/40 bg-cyan-500/5 flex items-center justify-center font-mono text-[10px] text-cyan-400/45">
+                            #{job.id}
+                          </div>
+                        ) : (
+                          <div
+                            className={`w-10 h-10 rounded-full flex flex-col items-center justify-center relative font-mono font-bold text-xs shadow-md transition-all group-hover:scale-110 active:scale-95 ${getJobBadgeClasses(job)}`}
+                          >
+                            <span className="leading-tight">#{job.id}</span>
+                            {job.willFail && (
+                              <span className="text-[7px] font-extrabold text-rose-300 uppercase tracking-tight -mt-0.5">
+                                FAIL
+                              </span>
+                            )}
+                            {job.attempts > 1 && (
+                              <span className="absolute -top-1 -right-1 text-[8px] font-mono font-bold bg-amber-500 text-black px-1 rounded-full border border-black shadow">
+                                {job.attempts}/3
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -927,21 +1351,49 @@ export default function QueueAnimationSimulator() {
                 <span className="text-[10px] text-slate-400 block mb-1.5 uppercase font-semibold">Token Reservoir:</span>
                 <div className="grid grid-cols-7 gap-1.5">
                   {Array.from({ length: 7 }).map((_, idx) => {
-                    const isAssignedHigh = idx < assignedTokensHigh;
-                    const isAssignedLow = idx >= assignedTokensHigh && idx < (assignedTokensHigh + assignedTokensLow);
+                    const dockedJob = dockedTokenJobs[idx];
+                    const incomingPriority = activeTargetSlots[idx];
+                    const isAssignedHigh =
+                      dockedJob?.priority === 'HIGH' ||
+                      (!dockedJob && idx < assignedTokensHigh);
+                    const isAssignedLow =
+                      dockedJob?.priority === 'LOW' ||
+                      (!dockedJob &&
+                        idx >= assignedTokensHigh &&
+                        idx < assignedTokensHigh + assignedTokensLow);
 
                     return (
                       <div
                         key={idx}
-                        className={`h-9 rounded-lg border flex flex-col items-center justify-center font-bold text-[11px] transition-all duration-300 ${
-                          isAssignedHigh
+                        ref={(el) => {
+                          tokenSlotRefs.current[idx] = el;
+                        }}
+                        className={`h-11 rounded-lg border flex flex-col items-center justify-center font-bold transition-all duration-300 relative ${
+                          dockedJob
+                            ? dockedJob.willFail
+                              ? 'bg-rose-500/90 text-white border-rose-300 shadow-[0_0_14px_rgba(244,63,94,0.55)] scale-105'
+                              : dockedJob.priority === 'HIGH'
+                              ? 'bg-emerald-500 text-black border-emerald-300 shadow-[0_0_14px_rgba(34,197,94,0.55)] scale-105'
+                              : 'bg-cyan-500 text-black border-cyan-300 shadow-[0_0_14px_rgba(6,182,212,0.55)] scale-105'
+                            : isAssignedHigh
                             ? 'bg-emerald-500 text-black border-emerald-400 shadow-[0_0_10px_rgba(34,197,94,0.4)] scale-105'
                             : isAssignedLow
                             ? 'bg-cyan-500 text-black border-cyan-400 shadow-[0_0_10px_rgba(6,182,212,0.4)] scale-105'
+                            : incomingPriority === 'HIGH'
+                            ? 'bg-emerald-500/10 border-dashed border-emerald-400/60 text-emerald-300 animate-pulse'
+                            : incomingPriority === 'LOW'
+                            ? 'bg-cyan-500/10 border-dashed border-cyan-400/60 text-cyan-300 animate-pulse'
                             : 'bg-black/50 border-white/10 text-slate-600'
                         }`}
                       >
-                        <span>T{idx + 1}</span>
+                        {dockedJob ? (
+                          <>
+                            <span className="text-[11px] font-extrabold leading-none">#{dockedJob.id}</span>
+                            <span className="text-[8px] font-semibold opacity-75 leading-none mt-0.5">T{idx + 1}</span>
+                          </>
+                        ) : (
+                          <span className="text-[11px]">T{idx + 1}</span>
+                        )}
                       </div>
                     );
                   })}
